@@ -225,6 +225,71 @@ func TestCustomerEmbeddingSwitch(t *testing.T) {
 	}
 }
 
+func TestCustomerIndexRecoversInterruptedBuild(t *testing.T) {
+	a := customerRuntime(t)
+	m := a.Customer
+	ctx := context.Background()
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"index":0,"embedding":[1,0]}],"object":"list"}`)
+	}))
+	defer service.Close()
+	app := models.SupportApp{Name: "Interrupted index", Config: customer.Raw(customer.Config{
+		EmbeddingURL: service.URL, EmbeddingModel: "model", EmbeddingDimensions: 2,
+	})}
+	if err := m.CreateApp(ctx, &app, customer.Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	entry := models.KnowledgeEntry{AppID: app.ID, Question: "Question", Answer: "Answer", Status: "published"}
+	old := models.KnowledgeIndex{AppID: app.ID, Driver: "portable", Model: "model", Dimensions: 2, Status: "building", Total: 1}
+	other := old
+	for _, row := range []any{&entry, &old, &other} {
+		if err := a.DB.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	vector := models.KnowledgeVector{IndexID: old.ID, EntryID: entry.ID, AppID: app.ID, Version: entry.Version, Embedding: make([]byte, 8)}
+	if err := a.DB.Create(&vector).Error; err != nil {
+		t.Fatal(err)
+	}
+	run := models.AIRun{AppID: app.ID, Kind: "index", Status: "running", Attempt: 1, LeaseToken: "expired",
+		AvailableAt: time.Now().Add(-time.Minute).UnixMilli(), DeadlineAt: time.Now().Add(time.Minute).UnixMilli(),
+		Output: customer.Raw(map[string]uint{"index_id": old.ID})}
+	if err := a.DB.Create(&run).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ProcessRun(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DB.First(&run, run.ID).Error; err != nil || run.Status != "completed" || run.Attempt != 2 {
+		t.Fatalf("index task did not complete on reclaim: %s attempt=%d, %v", run.Status, run.Attempt, err)
+	}
+	_, cfg, _, err := m.App(ctx, app.ID)
+	if err != nil || cfg.ActiveIndex == nil || cfg.ActiveIndex.ID == old.ID {
+		t.Fatal("expected a new active generation", cfg.ActiveIndex, err)
+	}
+	if err := a.DB.First(&old, old.ID).Error; err != nil || old.Status != "cleanup" {
+		t.Fatalf("interrupted generation was not scheduled for cleanup: %+v, %v", old, err)
+	}
+	var cleanup models.AIRun
+	if err := a.DB.Where("app_id = ? AND kind = ?", app.ID, "index_cleanup").Take(&cleanup).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ProcessRun(ctx, cleanup.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DB.First(&old, old.ID).Error; err != nil || old.Status != "failed" || old.Error == "" {
+		t.Fatalf("interrupted generation did not reach a terminal state: %+v, %v", old, err)
+	}
+	var remaining int64
+	if err := a.DB.Model(&models.KnowledgeVector{}).Where("index_id = ?", old.ID).Count(&remaining).Error; err != nil || remaining != 0 {
+		t.Fatalf("interrupted generation left %d vectors, %v", remaining, err)
+	}
+	if err := a.DB.First(&other, other.ID).Error; err != nil || other.Status != "building" {
+		t.Fatalf("another build was modified: %+v, %v", other, err)
+	}
+}
+
 func TestCustomerStreamingAndCancellation(t *testing.T) {
 	a := customerRuntime(t)
 	m := a.Customer

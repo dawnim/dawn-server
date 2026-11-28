@@ -46,18 +46,31 @@ func (m *Manager) DispatchPending(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) ProcessRun(ctx context.Context, id uint) (err error) {
-	lease := rand.Text()
-	result := m.DB.WithContext(ctx).Model(&models.AIRun{}).Where("id = ? AND (status = ? OR (status = ? AND available_at <= ?))", id, "queued", "running", time.Now().UnixMilli()).Updates(map[string]any{"status": "running", "lease_token": lease, "error": "", "attempt": gorm.Expr("attempt + 1"), "available_at": time.Now().Add(6 * time.Minute).UnixMilli()})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
+func (m *Manager) ProcessRun(ctx context.Context, id uint) error {
+	if id == 0 {
 		return nil
 	}
-	var run models.AIRun
-	if err = m.DB.WithContext(ctx).First(&run, id).Error; err != nil {
-		return err
+	return m.processRun(ctx, models.AIRun{ID: id})
+}
+
+func (m *Manager) processRun(ctx context.Context, run models.AIRun) (err error) {
+	lease := rand.Text()
+	now := time.Now()
+	until := now.Add(6 * time.Minute).UnixMilli()
+	if run.ID == 0 {
+		run.Status, run.LeaseToken, run.Attempt, run.AvailableAt = "running", lease, 1, until
+		run.DeadlineAt = now.Add(6 * time.Hour).UnixMilli()
+		if err = m.DB.WithContext(ctx).Create(&run).Error; err != nil {
+			return err
+		}
+	} else {
+		result := m.DB.WithContext(ctx).Model(&models.AIRun{}).Where("id = ? AND (status = ? OR (status = ? AND available_at <= ?))", run.ID, "queued", "running", now.UnixMilli()).Updates(map[string]any{"status": "running", "lease_token": lease, "error": "", "attempt": gorm.Expr("attempt + 1"), "available_at": until})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		if err = m.DB.WithContext(ctx).Where("lease_token = ?", lease).First(&run).Error; err != nil {
+			return err
+		}
 	}
 	if run.DeadlineAt == 0 {
 		run.DeadlineAt = time.Now().Add(6 * time.Hour).UnixMilli()
@@ -200,10 +213,14 @@ func (m *Manager) ProcessRun(ctx context.Context, id uint) (err error) {
 			err = m.ImportSource(runCtx, input.SourceID)
 		}
 	case "index":
-		err = m.BuildIndex(runCtx, run.AppID)
+		if err = m.recoverIndexBuild(ctx, &run); err != nil {
+			return err
+		}
+		return m.buildIndex(runCtx, &run)
 	case "index_cleanup":
 		var input struct {
-			Profile string `json:"profile"`
+			Profile   string `json:"profile"`
+			Abandoned bool   `json:"abandoned"`
 		}
 		if err = json.Unmarshal(run.Input, &input); err != nil {
 			return err
@@ -235,7 +252,11 @@ func (m *Manager) ProcessRun(ctx context.Context, id uint) (err error) {
 				err = m.DB.WithContext(runCtx).Migrator().DropTable(table)
 			}
 			if err == nil {
-				err = m.DB.WithContext(runCtx).Model(&index).Updates(map[string]any{"status": "cleaned", "error": ""}).Error
+				status, message := "cleaned", ""
+				if input.Abandoned {
+					status, message = "failed", "索引构建中断"
+				}
+				err = m.DB.WithContext(runCtx).Model(&index).Updates(map[string]any{"status": status, "error": message}).Error
 			} else {
 				_ = m.DB.WithContext(context.WithoutCancel(runCtx)).Model(&index).Update("error", err.Error()).Error
 			}

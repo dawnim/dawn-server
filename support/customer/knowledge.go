@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"golang.org/x/net/html"
@@ -342,8 +343,66 @@ func (m *Manager) Search(ctx context.Context, appID uint, question string) ([]Ev
 	return selected, nil
 }
 
-// BuildIndex 新代际全部完成后才切换活动配置，模型与维度不混用。
-func (m *Manager) BuildIndex(ctx context.Context, appID uint) (err error) {
+// BuildIndex 同步构建索引，执行记录可由队列恢复。
+func (m *Manager) BuildIndex(ctx context.Context, appID uint) error {
+	return m.processRun(ctx, models.AIRun{AppID: appID, Kind: "index"})
+}
+
+// lockIndexRun 在登记或发布代际的事务中阻止失去租约的执行继续写入。
+func lockIndexRun(tx *gorm.DB, run *models.AIRun) error {
+	var current models.AIRun
+	return tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").
+		Where("id = ? AND status = ? AND lease_token = ? AND available_at > ?", run.ID, "running", run.LeaseToken, time.Now().UnixMilli()).
+		Take(&current).Error
+}
+
+func (m *Manager) recoverIndexBuild(ctx context.Context, run *models.AIRun) error {
+	var output struct {
+		IndexID uint `json:"index_id"`
+	}
+	if len(run.Output) != 0 {
+		if err := json.Unmarshal(run.Output, &output); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return m.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockIndexRun(tx, run); err != nil {
+			return err
+		}
+		now := time.Now()
+		// 已有数据中未关联执行记录的构建，超过最长执行时间后也可回收。
+		var indexes []models.KnowledgeIndex
+		if err := tx.Where("app_id = ? AND status = ? AND (id = ? OR updated_at < ?)",
+			run.AppID, "building", output.IndexID, now.Add(-6*time.Hour).UnixMilli()).Find(&indexes).Error; err != nil {
+			return err
+		}
+		for _, index := range indexes {
+			result := tx.Model(&index).Where("status = ?", "building").
+				Updates(map[string]any{"status": "cleanup", "error": "索引构建中断"})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				continue
+			}
+			cleanup := models.AIRun{
+				AppID: run.AppID, Kind: "index_cleanup",
+				Input:       Raw(map[string]any{"profile": strconv.FormatUint(uint64(index.ID), 10), "abandoned": true}),
+				AvailableAt: now.Add(time.Minute).UnixMilli(), DeadlineAt: now.Add(6 * time.Hour).UnixMilli(),
+			}
+			if err := tx.Create(&cleanup).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// buildIndex 新代际全部完成后才切换活动配置，模型与维度不混用。
+func (m *Manager) buildIndex(ctx context.Context, run *models.AIRun) (err error) {
+	appID := run.AppID
 	app, cfg, secrets, err := m.App(ctx, appID)
 	if err != nil {
 		return err
@@ -378,27 +437,42 @@ func (m *Manager) BuildIndex(ctx context.Context, appID uint) (err error) {
 		return ErrInvalid
 	}
 	index := models.KnowledgeIndex{AppID: appID, Driver: spec.Driver, Model: spec.Model, Dimensions: spec.Dimensions, Status: "building", Total: len(entries)}
-	if err = m.DB.WithContext(ctx).Create(&index).Error; err != nil {
+	if err = m.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockIndexRun(tx, run); err != nil {
+			return err
+		}
+		if err := tx.Create(&index).Error; err != nil {
+			return err
+		}
+		return tx.Model(run).Update("output", Raw(map[string]uint{"index_id": index.ID})).Error
+	}); err != nil {
 		return err
 	}
 	spec.ID = index.ID
 	spec.Profile = strconv.FormatUint(uint64(index.ID), 10)
 	table, _ := indexTable(spec.Profile)
 	complete := false
-	tableCreated := false
 	defer func() {
 		if !complete {
-			cleanup := m.DB.WithContext(context.WithoutCancel(ctx))
-			if spec.Driver == "mariadb" && tableCreated {
-				_ = cleanup.Migrator().DropTable(table)
-			} else if spec.Driver != "mariadb" {
-				_ = cleanup.Where("index_id = ?", index.ID).Delete(&models.KnowledgeVector{}).Error
-			}
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			cleanup := m.DB.WithContext(cleanupCtx)
 			message := "索引构建未完成"
 			if err != nil {
 				message = err.Error()
 			}
-			_ = cleanup.Model(&index).Updates(map[string]any{"status": "failed", "error": message}).Error
+			result := cleanup.Model(&index).Where("status = ?", "building").Update("error", message)
+			if result.Error == nil && result.RowsAffected == 1 {
+				var cleanupErr error
+				if spec.Driver == "mariadb" {
+					cleanupErr = cleanup.Migrator().DropTable(table)
+				} else {
+					cleanupErr = cleanup.Where("index_id = ?", index.ID).Delete(&models.KnowledgeVector{}).Error
+				}
+				if cleanupErr == nil {
+					_ = cleanup.Model(&index).Where("status = ?", "building").Update("status", "failed").Error
+				}
+			}
 		}
 	}()
 	if spec.Driver == "mariadb" {
@@ -406,7 +480,6 @@ func (m *Manager) BuildIndex(ctx context.Context, appID uint) (err error) {
 		if err != nil {
 			return err
 		}
-		tableCreated = true
 	}
 	for i, entry := range entries {
 		v, e := m.embed(ctx, spec, false, entry.Question+"\n"+entry.Answer, secrets.EmbeddingAPIKey)
@@ -435,6 +508,9 @@ func (m *Manager) BuildIndex(ctx context.Context, appID uint) (err error) {
 	cfg.ActiveIndex = &spec
 	cfg.IndexProfile = spec.Profile
 	err = m.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if e := lockIndexRun(tx, run); e != nil {
+			return e
+		}
 		// 发布期间知识发生变化则保留旧索引，交由调用方重新构建。
 		var current []models.KnowledgeEntry
 		if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Scopes(availableSource).Select("id", "version").Where("app_id = ? AND status = ?", appID, "published").Order("id").Find(&current).Error; e != nil {
@@ -459,8 +535,12 @@ func (m *Manager) BuildIndex(ctx context.Context, appID uint) (err error) {
 		if result.RowsAffected != 1 {
 			return ErrConflict
 		}
-		if e := tx.Model(&index).Update("status", "active").Error; e != nil {
-			return e
+		activate := tx.Model(&index).Where("status = ?", "building").Update("status", "active")
+		if activate.Error != nil {
+			return activate.Error
+		}
+		if activate.RowsAffected != 1 {
+			return ErrConflict
 		}
 		if previousIndex != nil {
 			if previousIndex.ID != 0 {
@@ -472,7 +552,7 @@ func (m *Manager) BuildIndex(ctx context.Context, appID uint) (err error) {
 				return e
 			}
 		}
-		return nil
+		return tx.Model(run).Updates(map[string]any{"status": "completed", "error": ""}).Error
 	})
 	complete = err == nil
 	return err
