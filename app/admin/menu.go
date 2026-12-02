@@ -44,8 +44,8 @@ var StableKey = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
 func (a *App) registerMenus() error {
 	a.MenuDefinitions = []Menu{
 		{Key: "dawn.dashboard", Title: "仪表盘", Path: "/dashboard", Icon: "ri:pie-chart-line", Sort: 0},
-		{Key: "dawn.home", ParentKey: "dawn.dashboard", Title: "工作台", Path: "/dashboard/console", Component: "/dashboard/console", Icon: "ri:home-smile-2-line", Sort: 0},
-		{Key: "dawn.profile", ParentKey: "dawn.dashboard", Title: "个人中心", Path: "/dashboard/user-center", Component: "/dashboard/user-center", Hidden: true, Sort: 1000},
+		{Key: "dawn.home", KeepAlive: true, ParentKey: "dawn.dashboard", Title: "工作台", Path: "/dashboard/console", Component: "/dashboard/console", Icon: "ri:home-smile-2-line", Sort: 0},
+		{Key: "dawn.profile", KeepAlive: true, ParentKey: "dawn.dashboard", Title: "个人中心", Path: "/dashboard/user-center", Component: "/dashboard/user-center", Hidden: true, Sort: 1000},
 		{Key: "dawn.system", Title: "系统管理", Path: "/system", Icon: "ri:user-3-line", Sort: 10},
 		{Key: "dawn.support", Title: "客户服务", Path: "/support", Icon: "ri:customer-service-2-line", Sort: 15},
 		{Key: "dawn.maintenance", Title: "运维管理", Path: "/maintenance", Icon: "ri:shield-check-line", Sort: 20},
@@ -72,7 +72,7 @@ func (a *App) registerMenus() error {
 		{"horizon", "队列监控", "dawn.maintenance", "/safeguard/horizon", "list"},
 	} {
 		key := "dawn." + item.name
-		a.MenuDefinitions = append(a.MenuDefinitions, Menu{Key: key, ParentKey: item.parent, Title: item.title, Path: item.component, Component: item.component, Permission: key + ".list", Icon: icons[item.name], Sort: map[string]int{"users": 10, "departments": 20, "roles": 30, "posts": 40, "menus": 50, "settings": 60, "attachments": 10, "database": 20, "server": 30, "cache": 40, "logs": 60, "generator": 10, "horizon": 80, "support_apps": 10, "knowledge": 20, "members": 30}[item.name]})
+		a.MenuDefinitions = append(a.MenuDefinitions, Menu{Key: key, KeepAlive: true, ParentKey: item.parent, Title: item.title, Path: item.component, Component: item.component, Permission: key + ".list", Icon: icons[item.name], Sort: map[string]int{"users": 10, "departments": 20, "roles": 30, "posts": 40, "menus": 50, "settings": 60, "attachments": 10, "database": 20, "server": 30, "cache": 40, "logs": 60, "generator": 10, "horizon": 80, "support_apps": 10, "knowledge": 20, "members": 30}[item.name]})
 		for _, action := range strings.Fields(item.actions) {
 			permission := Permission{Key: key + "." + action, Title: titles[action], ParentKey: key}
 			a.PermissionDefinitions[permission.Key] = permission
@@ -91,8 +91,8 @@ func (a *App) registerMenus() error {
 		a.PermissionDefinitions[p.Key] = p
 	}
 	a.MenuDefinitions = append(a.MenuDefinitions,
-		Menu{Key: "dawn.login_logs", ParentKey: "dawn.maintenance", Title: "登录日志", Path: "/safeguard/login-log", Component: "/safeguard/login-log", Permission: "dawn.logs.list", Icon: "ri:login-circle-line", Sort: 50},
-		Menu{Key: "dawn.email_logs", ParentKey: "dawn.maintenance", Title: "邮件日志", Path: "/safeguard/email-log", Component: "/safeguard/email-log", Permission: "dawn.logs.list", Icon: "ri:mail-line", Sort: 70},
+		Menu{Key: "dawn.login_logs", KeepAlive: true, ParentKey: "dawn.maintenance", Title: "登录日志", Path: "/safeguard/login-log", Component: "/safeguard/login-log", Permission: "dawn.logs.list", Icon: "ri:login-circle-line", Sort: 50},
+		Menu{Key: "dawn.email_logs", KeepAlive: true, ParentKey: "dawn.maintenance", Title: "邮件日志", Path: "/safeguard/email-log", Component: "/safeguard/email-log", Permission: "dawn.logs.list", Icon: "ri:mail-line", Sort: 70},
 	)
 	for _, menu := range a.Options.Menus {
 		if !strings.HasPrefix(menu.Key, "app.") {

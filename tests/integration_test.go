@@ -122,6 +122,15 @@ func TestApplication(t *testing.T) {
 	if dashboard["key"] != "dawn.dashboard" || dashboard["title"] != "仪表盘" {
 		t.Fatal("仪表盘目录错误", dashboard)
 	}
+	for _, group := range result["data"].([]any) {
+		children, _ := group.(map[string]any)["children"].([]any)
+		for _, row := range children {
+			menu := row.(map[string]any)
+			if strings.HasPrefix(menu["key"].(string), "dawn.") && menu["component"] != nil && menu["keep_alive"] != true {
+				t.Fatal("内置后台页面应在切换标签时保留状态", menu["key"])
+			}
+		}
+	}
 	workbench := dashboard["children"].([]any)[0].(map[string]any)
 	if workbench["key"] != "dawn.home" || workbench["title"] != "工作台" || workbench["component"] != "/dashboard/console" {
 		t.Fatal("工作台必须挂在仪表盘下面", workbench)
